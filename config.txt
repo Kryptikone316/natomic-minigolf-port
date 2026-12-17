@@ -1,0 +1,16 @@
+# Mini Golf: settings. The Options screen changes these (and rewrites this file); they can also be edited by hand.
+# Delete the file to get the normal settings back.
+
+# whole = the whole level on screen, scaled down (the 1024 pixel wide program).
+# close = the 640 pixel wide program at full size; the picture follows the runner.
+video = whole
+
+sounds = on
+music = on
+volume = 100
+
+# Game steps (and pictures) a second: 25 to 50, in fives. 50 is the original, full speed.
+fps = 50
+
+# The handheld's single processor core mixes the music while it runs the game: light = half the work.
+music_mixing = light
