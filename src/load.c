@@ -1,4 +1,4 @@
-/* Loader for the player's copy of the game (minigolf_installer.exe, or the extracted Mini Golf.exe and .xm files).
+/* Loader for the player's copy of the game (minigolf.zip, the installer in it, or the installed golf.exe).
  * File format knowledge from the public MMF 1.5 notes of KlikBack and from Anaconda's mmfparser (both GPL-3). */
 #include "mmf.h"
 #include <ctype.h>
@@ -12,7 +12,6 @@
 #define STBI_NO_STDIO
 #define STBI_ONLY_PNG
 #include "../third_party/stb_image.h"
-#include "../third_party/bzip2/bzlib.h"
 
 App A;
 
@@ -399,14 +398,32 @@ static void on_sound(int h, Span d) {
         s->pcm[i] = bits == 16 ? (int16_t)u16_(data, i * 2) : (int16_t)(((int)u8_(data, i) - 128) * 256);
 }
 
+/* a MIDI tune: checksum, references, size, kind, name (length at 18, then the name), then the file itself */
+static void on_music(int h, Span d) {
+    long p = 22 + (long)u32_(d, 18), n;
+    if (h < 0 || h >= MAX_MUSIC || p < 22 || p > d.n) return;
+    while (p + 4 <= d.n && memcmp(d.p + p, "MThd", 4)) p++;
+    n = d.n - p;
+    if (n < 14) return;
+    A.mus[h].data = xalloc((size_t)n);
+    memcpy(A.mus[h].data, d.p + p, (size_t)n);
+    A.mus[h].len = n;
+#ifdef MINIGOLF_TEST
+    if (getenv("MINIGOLF_DUMPMID")) {                        /* test: the tunes as .mid files, for the synth benchmark */
+        char q[600]; FILE* f;
+        snprintf(q, sizeof q, "%s/%02d.mid", getenv("MINIGOLF_DUMPMID"), h);
+        if ((f = fopen(q, "wb"))) { fwrite(d.p + p, 1, (size_t)n, f); fclose(f); }
+    }
+#endif
+}
+
 /* a Windows font description: what matters here is bold (weight 700) or not, and whether it is Arial */
 static void on_font(int h, Span d) {
-    int bold, arial = 0;
-    long i;
+    int size, bold;
     if (h < 0 || h >= MAX_FONTS) return;
-    bold = u16_(d, 22) >= 600;
-    for (i = 24; i + 5 <= d.n; i++) if (!memcmp(d.p + i, "Arial", 5) && !d.p[i + 5 < d.n ? i + 5 : i]) { arial = 1; break; }
-    A.font_face[h] = s16_(d, 14) <= -14 ? 1 : 0;
+    size = abs(s16_(d, 14)); bold = u16_(d, 22) >= 600;
+    /* the baked faces (font.h): 0 = 11, 1 = 13 bold, 2 = 16 bold, 3 = 27 */
+    A.font_face[h] = size >= 22 ? 3 : size >= 15 ? 2 : bold ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ objects */
@@ -424,13 +441,11 @@ static void read_movement(Object* o, Span b, long m) {
         mv->loop = (int)u8_(b, p + 6); mv->reposition = (int)u8_(b, p + 7); mv->reverse = (int)u8_(b, p + 8);
         if (n > 256) { g_bad = 1; return; }
         mv->nsteps = n; mv->steps = xalloc((size_t)n * sizeof(PathStep));
-        for (i = 0; i < n; i++) {
+        for (i = 0; i < n; i++, q += 14) {       /* MMF 1.5: plain 14 byte records (later versions put sizes and names in) */
             PathStep* s = &mv->steps[i];
-            int size = (int)u8_(b, q + 1);
-            s->speed = (int)u8_(b, q + 2); s->dir = (int)u8_(b, q + 3);
-            s->dx = s16_(b, q + 4); s->dy = s16_(b, q + 6); s->cs = s16_(b, q + 8); s->sn = s16_(b, q + 10);
-            s->length = s16_(b, q + 12); s->pause = s16_(b, q + 14);
-            q += size;
+            s->speed = (int)u8_(b, q); s->dir = (int)u8_(b, q + 1);
+            s->dx = s16_(b, q + 2); s->dy = s16_(b, q + 4); s->cs = s16_(b, q + 6); s->sn = s16_(b, q + 8);
+            s->length = s16_(b, q + 10); s->pause = s16_(b, q + 12);
         }
     }
 }
@@ -463,7 +478,7 @@ static void read_anims(Object* o, Span b, long a) {
 }
 
 static void read_definition(Object* o, Span b) {
-    long mv, an, cnt, sys, ext, values;
+    long mv, an, cnt, sys, values;
     int i;
     char tag[5] = {0};
     if (o->type == OT_QUICKBACK) {
@@ -486,7 +501,7 @@ static void read_definition(Object* o, Span b) {
         if (q == 0xFFFF) break;
         o->qual[o->nqual++] = (int)q;
     }
-    ext = (long)u16_(b, 0x24); values = (long)u16_(b, 0x26);
+    values = (long)u16_(b, 0x26);
     (void)values;                       /* initial alterable values: this game's objects have none */
     o->flags = (int)u16_(b, 0x28);
     memcpy(tag, at(b, 0x2C, 4), 4);
@@ -510,27 +525,28 @@ static void read_definition(Object* o, Span b) {
     }
     if (o->type == OT_STRING && sys) {
         o->w = (int)u16_(b, sys + 4); o->h = (int)u16_(b, sys + 6);
-        if (u16_(b, sys + 8)) {
-            long p = sys + (long)u16_(b, sys + 10);
-            o->text_font = (int)u16_(b, p + 2);
-            o->text_color = u32_(b, p + 4);
-            o->text_flags = (int)u16_(b, p + 8);
-            o->text = str_at(b, p + 10);
+        {
+            int np = (int)u16_(b, sys + 8), k;
+            if (np > MAX_PARAS) np = MAX_PARAS;
+            for (k = 0; k < np; k++) {
+                long p = sys + (long)u16_(b, sys + 10 + 2 * k);
+                if (!k) {
+                    o->text_font = (int)u16_(b, p + 2);
+                    o->text_color = u32_(b, p + 4);
+                    o->text_flags = (int)u16_(b, p + 8);
+                }
+                o->para[k] = str_at(b, p + 10);
+                o->para_color[k] = u32_(b, p + 4);
+            }
+            o->nparas = np;
+            o->text = np ? o->para[0] : NULL;
         }
     }
     if (o->type >= OT_EXT) {
-        if (!memcmp(tag, "BSYS", 4)) o->ext = EXT_BOX;
-        else if (!memcmp(tag, "ELIF", 4)) o->ext = EXT_FILE;
-        else if (!memcmp(tag, "3BOM", 4)) o->ext = EXT_ARRAY;
-        else if (!memcmp(tag, "LTCW", 4)) o->ext = EXT_WINCTRL;
-        else if (!memcmp(tag, "0MAS", 4)) o->ext = EXT_DMC;   /* shared by two extensions; told apart by name below */
-        if (o->ext == EXT_DMC && strstr(o->name, "Direction")) o->ext = EXT_DIRCALC;
-        if (o->ext == EXT_DMC && strstr(o->name, "Browser")) o->ext = EXT_BROWSER;
-        if (o->ext == EXT_BOX && ext) {
-            o->box_w = (int)u16_(b, ext + 8); o->box_h = (int)u16_(b, ext + 10);
-            o->box_mode = (int)(u32_(b, ext + 12) >> 16);
-            o->box_image = (int)u16_(b, ext + 28);
-        }
+        static const struct { const char* tag; int ext; } kind[] = {
+            { "0XIM", EXT_MIXER }, { "02SD", EXT_STORE }, { "0INI", EXT_INI }, { "GULP", EXT_PLUGIN },
+            { "0ntB", EXT_BUTTON }, { "00zE", EXT_EDIT }, { "0MAS", EXT_DMC } };
+        for (i = 0; i < (int)(sizeof kind / sizeof *kind); i++) if (!memcmp(tag, kind[i].tag, 4)) o->ext = kind[i].ext;
     }
 }
 
@@ -551,6 +567,7 @@ static void read_object_bank(Span b) {
             snprintf(cur->name, sizeof cur->name, "%.*s", (int)(c.body.n < 39 ? c.body.n : 39), (const char*)c.body.p);
         } else if (c.id == 0x4446 && cur) {
             read_definition(cur, c.body);
+            if (cur->ext == EXT_DMC && strstr(cur->name, "String")) cur->ext = EXT_PARSER;
         } else if (c.id == 0x7F7F) { done++; cur = NULL; }
     }
 }
@@ -611,7 +628,7 @@ static void read_expression(Expr* e, Span d, long o) {
             x.kind = X_OBJ;
             x.obj = (uint16_t)u16_(d, o + 4);
             if (size >= 10) x.extra = (uint16_t)u16_(d, o + 8);
-            if ((t == 34 && n == 48) || (t == 2 && n == 13)) { x.t = (int8_t)t; stack[nst++] = x; }  /* GetValue(key), Flag(n) */
+            if ((t == 32 && n == 51) || (t == 2 && n == 13)) { x.t = (int8_t)t; stack[nst++] = x; }  /* GetValue(key), Flag(n) */
             else out[nout++] = x;
         } else { x.kind = X_SYS; out[nout++] = x; }
         o += size;
@@ -637,8 +654,10 @@ static void read_param(Param* q, Span r) {
             q->pos.x = s16_(d, 4); q->pos.y = s16_(d, 6);
             q->pos.dir = (int)u32_(d, 12); q->pos.ptype = s16_(d, 16);
             if (t == 9 || t == 18) q->obj = (int)u16_(d, 24);
+            if (t == 18) q->value = s16_(d, 30);          /* "shoot": the speed */
             break;
         case 13: q->value = (int)u32_(d, 0); break;           /* "every": the interval in ms (then a counter) */
+        case 31: q->value = (int)u16_(d, 0); break;           /* a paragraph number */
         case 35: q->value = s16_(d, 0); break;                    /* a sample: its handle (then flags and the name) */
         case 14: case 44: q->value = (int)u16_(d, 0); break;
         case 15: case 22: case 23: case 27: case 45: case 46: case 52: case 53: case 54:
@@ -661,9 +680,9 @@ static long read_ace(Ace* a, Span rec, long o, int is_cond) {
     int i;
     a->t = (int8_t)u8_(r, 2); a->n = (int8_t)u8_(r, 3); a->obj = (uint16_t)u16_(r, 4); a->shared = -1;
     a->flags = (int)u8_(r, 8); a->flags2 = (int)u8_(r, 9); a->np = (int)u8_(r, 10);
-    /* "upon collision" with another object / with the background: the rows that use them only run once per contact
-     * (the "not always" flag, or a flag the row sets), so they are tested like the plain overlap conditions */
-    if (is_cond && a->t >= 0 && a->n == -14) a->n = -4;
+    /* "upon collision" with another object is the plain overlap test, true only when the contact starts. With the
+     * background, the rows that use it carry the "not always" flag, so it needs nothing of its own */
+    if (is_cond && a->t >= 0 && a->n == -14) { a->n = -4; a->edge = 1; }
     if (is_cond && a->t >= 0 && a->n == -13) a->n = -23;
     p = is_cond ? 14 : 12;
     a->p = xalloc((size_t)a->np * sizeof(Param));
@@ -794,29 +813,27 @@ static int load_package(const uint8_t* d, long n) {
         else if (c.id == 0x6666) read_bank(c.body, on_image);
         else if (c.id == 0x6667) read_bank(c.body, on_font);
         else if (c.id == 0x6668) read_bank(c.body, on_sound);
+        else if (c.id == 0x6669) read_bank(c.body, on_music);
         if (c.id == 0x7F7F) break;
     }
     if (g_bad || !A.nframes) return fail("The game data could not be read.\nThe download may be damaged.");
-    if (A.win_w <= 0 || A.win_w > 1024) A.win_w = 640;
-    if (A.win_h <= 0 || A.win_h > 480) A.win_h = 200;
+    if (A.win_w <= 0 || A.win_w > 640) A.win_w = 640;
+    if (A.win_h <= 0 || A.win_h > 480) A.win_h = 480;
     if (A.lives < 0 || A.lives > 99) A.lives = 3;
     return 0;
 }
 
 /* ------------------------------------------------------------------ finding the files */
-/* The player may give us any of: the installer (minigolf_installer.exe), the zip it is downloaded in, or the two
- * game programs (Mini Golf.exe, Mini Golf_smallres.exe) with xm-orng.xm. All three are handled alike: every piece that
- * turns up is classified by what it is, not by its name. */
-typedef struct { uint8_t* d; long n; } Blob;
-typedef struct { Blob big, small, xm; } Sources;
-
+/* The player may give us the download (minigolf.zip), the installer inside it (minigolf.exe), or the installed
+ * golf.exe. The installer is a Clickteam one: after the program's own sections comes a list of chunks, and the last
+ * (0x7F7F) holds the installed files, each a stream in Clickteam's deflate, one after another. */
 static uint8_t* slurp(const char* path, long* len) {
     FILE* f = fopen(path, "rb");
     uint8_t* d;
     long n;
     if (!f) return NULL;
     fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n < 0 || n > 64L * 1024 * 1024) { fclose(f); return NULL; }
+    if (n < 0 || n > 16L * 1024 * 1024) { fclose(f); return NULL; }
     d = xalloc((size_t)n);
     if (fread(d, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(d); return NULL; }
     fclose(f);
@@ -829,152 +846,128 @@ static int ends_with(const char* s, const char* suffix) {
     return a >= b && !strcasecmp(s + a - b, suffix);
 }
 
-static void add_file(const char* name, uint8_t* data, long len) {
-    NamedFile* f;
-    if (A.nfiles >= 24 || !data) { free(data); return; }
-    f = &A.file[A.nfiles++];
-    snprintf(f->name, sizeof f->name, "%s", name);
-    f->data = data; f->len = len;
-}
-
-const NamedFile* app_file(const char* name) {
-    int i;
-    for (i = 0; i < A.nfiles; i++) if (!strcasecmp(A.file[i].name, name)) return &A.file[i];
-    return NULL;
-}
-
-/* The width of the program's window if this is a Fusion program with its game appended, else 0. */
-static int exe_window(const uint8_t* d, long n) {
+/* Is this a Fusion program with its game appended? */
+static int is_game(const uint8_t* d, long n) {
     long p;
     if (n < 1024 || d[0] != 'M' || d[1] != 'Z') return 0;
-    for (p = 0; p + 26 <= n; p++)
-        if (d[p] == 'P' && !memcmp(d + p, "PAME", 4) && rd16(d + p + 16) == 0x2223) {
-            /* the header chunk is usually compressed: read it the way the loader does */
-            Span s = { d, n };
-            long o = p + 16;
-            Chunk c;
-            int w = 0, bad = g_bad;
-            if (next_chunk(s, &o, &c)) {
-                if (c.body.n >= 12) w = (int)u16_(c.body, 8);
-                if (c.body.p < d || c.body.p >= d + n) free((void*)c.body.p);
-            }
-            g_bad = bad;
-            return w;
-        }
+    for (p = 0; p + 18 <= n; p++)
+        if (d[p] == 'P' && !memcmp(d + p, "PAME", 4) && rd16(d + p + 16) == 0x2223) return 1;
     return 0;
 }
 
-static void take(Blob* slot, uint8_t* d, long n) {
-    if (slot->d) { free(d); return; }
-    slot->d = d; slot->n = n;
-}
-
-static void take_exe(Sources* s, uint8_t* d, long n) {
-    int w = exe_window(d, n);
-    if (!w) { free(d); return; }
-    take(w > 640 ? &s->big : &s->small, d, n);
-}
-
-static int is_xm(const uint8_t* d, long n) { return n > 400 && !memcmp(d, "Extended Module:", 16); }
-
-/* The installer's data (Clickteam Install Creator): the files are zlib streams, each one right after a 0x01 byte; the
- * last one is a bzip2 stream. Candidates are tried and kept if what comes out is one of ours. */
-static void scan_installer(Sources* s, const uint8_t* z, long n) {
-    long i;
-    for (i = 8; i + 8 < n; i++) {
-        if (z[i] == 1 && z[i + 1] == 0x78 && (z[i + 2] == 0xda || z[i + 2] == 0x9c)) {
-            int outlen = 0;
-            char* out;
-            if (s->big.d && s->small.d) continue;
-            out = stbi_zlib_decode_malloc_guesssize_headerflag((const char*)z + i + 1, (int)(n - i - 1), 1 << 20, &outlen, 1);
-            if (!out) continue;
-            if (outlen > 100000 && exe_window((const uint8_t*)out, outlen)) take_exe(s, (uint8_t*)out, outlen);
-            else free(out);
-        } else if (z[i] == 'B' && z[i + 1] == 'Z' && z[i + 2] == 'h' && z[i + 3] >= '1' && z[i + 3] <= '9' && !s->xm.d &&
-                   !memcmp(z + i + 4, "\x31\x41\x59\x26\x53\x59", 6)) {
-            unsigned cap = 6u << 20;
-            uint8_t* out = xalloc(cap);
-            if (BZ2_bzBuffToBuffDecompress((char*)out, &cap, (char*)z + i, (unsigned)(n - i), 0, 0) == BZ_OK && is_xm(out, (long)cap)) {
-                s->xm.d = out; s->xm.n = (long)cap;
-            } else free(out);
-        }
+/* Where the data appended to a Windows program starts (the end of its last section), 0 if this is not one. */
+static long overlay_of(const uint8_t* d, long n) {
+    long pe, table, end = 0;
+    int i, count;
+    if (n < 0x40 || d[0] != 'M' || d[1] != 'Z') return 0;
+    pe = (long)rd32(d + 0x3c);
+    if (pe < 0 || pe > n - 24 || memcmp(d + pe, "PE\0\0", 4)) return 0;
+    count = (int)rd16(d + pe + 6);
+    table = pe + 24 + (long)rd16(d + pe + 20);
+    for (i = 0; i < count; i++) {
+        long e;
+        if (table + 40L * i + 40 > n) return 0;
+        e = (long)rd32(d + table + 40L * i + 20) + (long)rd32(d + table + 40L * i + 16);
+        if (e > end) end = e;
     }
+    return end > 0 && end < n ? end : 0;
 }
 
-/* Entries of the zip (stored or deflated, found via the central directory): the programs, the music, or an
- * installer inside. */
-static void from_zip(const uint8_t* z, long n, Sources* src) {
+/* The game program out of the installer (malloc'd), or NULL. */
+static uint8_t* from_installer(const uint8_t* d, long n, long* len) {
+    const long cap = 4L << 20;
+    long o = overlay_of(d, n);
+    uint8_t* out;
+    if (!o) return NULL;
+    while (o + 8 <= n && rd16(d + o) != 0x7F7F) {
+        long size = (long)rd32(d + o + 4);
+        if (size < 0 || size > n - o - 8) return NULL;
+        o += 8 + size;
+    }
+    if (o + 12 > n) return NULL;
+    out = xalloc((size_t)cap);
+    for (o += 12; o < n - 4;) {                    /* the chunk header, then the payload's own length */
+        long used = 0, got = ct_inflate(d + o, n - o, out, cap, &used);
+        if (got < 0 || used <= 0) break;
+        if (is_game(out, got)) { *len = got; return out; }
+        o += used;
+    }
+    free(out);
+    return NULL;
+}
+
+/* The game program out of whatever this file is (malloc'd), or NULL. The caller keeps d. */
+static uint8_t* from_program(const uint8_t* d, long n, long* len) {
+    if (is_game(d, n)) {
+        uint8_t* out = xalloc((size_t)n);
+        memcpy(out, d, (size_t)n);
+        *len = n;
+        return out;
+    }
+    return from_installer(d, n, len);
+}
+
+/* The programs in a zip (stored or deflated, found via the central directory). */
+static uint8_t* from_zip(const uint8_t* z, long n, long* len) {
     long e, p;
     int count, i;
     for (e = n - 22; e >= 0 && e >= n - 22 - 65535; e--) if (rd32(z + e) == 0x06054b50u) break;
-    if (e < 0 || e < n - 22 - 65535) return;
+    if (e < 0 || e < n - 22 - 65535) return NULL;
     count = (int)rd16(z + e + 10);
     p = (long)rd32(z + e + 16);
     for (i = 0; i < count && p >= 0 && p + 46 <= n; i++) {
         int method, nl, xl, cl;
         long csize, usize, local, data;
         char name[128];
-        const char* base;
-        uint8_t* out;
+        uint8_t *out, *game;
         if (rd32(z + p) != 0x02014b50u) break;
         method = (int)rd16(z + p + 10); csize = (long)rd32(z + p + 20); usize = (long)rd32(z + p + 24);
         nl = (int)rd16(z + p + 28); xl = (int)rd16(z + p + 30); cl = (int)rd16(z + p + 32); local = (long)rd32(z + p + 42);
         snprintf(name, sizeof name, "%.*s", (p + 46 + nl <= n) ? nl : 0, (const char*)z + p + 46);
         p += 46 + nl + xl + cl;
-        base = strrchr(name, '/');
-        base = base ? base + 1 : name;
-        if (!ends_with(base, ".exe") && !ends_with(base, ".xm")) continue;
+        if (!ends_with(name, ".exe")) continue;
         if (local < 0 || local + 30 > n || rd32(z + local) != 0x04034b50u) continue;
         data = local + 30 + (long)rd16(z + local + 26) + (long)rd16(z + local + 28);
-        if (csize < 0 || usize < 0 || usize > 32L * 1024 * 1024 || data + csize > n) continue;
+        if (csize < 0 || usize <= 0 || usize > 16L * 1024 * 1024 || data + csize > n) continue;
         out = xalloc((size_t)usize);
         if (method == 0 && csize == usize) memcpy(out, z + data, (size_t)usize);
         else if (method != 8 || stbi_zlib_decode_noheader_buffer((char*)out, (int)usize, (const char*)z + data, (int)csize) != (int)usize) {
             free(out); continue;
         }
-        if (ends_with(base, ".xm")) { if (is_xm(out, usize)) take(&src->xm, out, usize); else free(out); }
-        else if (exe_window(out, usize)) take_exe(src, out, usize);
-        else { scan_installer(src, out, usize); free(out); }
+        game = from_program(out, usize, len);
+        free(out);
+        if (game) return game;
     }
+    return NULL;
 }
 
-static void read_one(const char* path, Sources* src) {
-    long n = 0;
-    uint8_t* d = slurp(path, &n);
-    if (!d) return;
-    if (ends_with(path, ".zip")) { from_zip(d, n, src); free(d); }
-    else if (ends_with(path, ".xm")) { if (is_xm(d, n)) take(&src->xm, d, n); else free(d); }
-    else if (exe_window(d, n)) take_exe(src, d, n);
-    else { scan_installer(src, d, n); free(d); }
-}
-
-static void read_dir(const char* dir, Sources* src) {
-    DIR* d = opendir(dir);
+static uint8_t* find_game(const char* dir, long* len) {
+    DIR* dd = opendir(dir);
     struct dirent* e;
-    while (d && (e = readdir(d))) {
+    uint8_t* game = NULL;
+    while (!game && dd && (e = readdir(dd))) {
         char p[1300];
-        if (!ends_with(e->d_name, ".zip") && !ends_with(e->d_name, ".exe") && !ends_with(e->d_name, ".xm")) continue;
+        long n = 0;
+        uint8_t* d;
+        if (!ends_with(e->d_name, ".zip") && !ends_with(e->d_name, ".exe")) continue;
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        read_one(p, src);
+        d = slurp(p, &n);
+        if (!d) continue;
+        game = ends_with(p, ".zip") ? from_zip(d, n, len) : from_program(d, n, len);
+        free(d);
     }
-    if (d) closedir(d);
+    if (dd) closedir(dd);
+    return game;
 }
 
-/* variant: 0 = the 1024 pixel wide version, 1 = the 640 pixel one. If only one of them is there it is used. */
-int app_load(const char* dir, int variant, char* err, size_t errlen) {
-    Sources src;
-    Blob* use;
+int app_load(const char* dir, char* err, size_t errlen) {
+    long n = 0;
+    uint8_t* d;
     int rc;
     g_err = err; g_errlen = errlen;
-    memset(&src, 0, sizeof src);
-    read_dir(dir, &src);
-    if (!src.big.d && !src.small.d)
-        return fail("Game files not found.\nCopy minigolf_installer.zip (or the .exe)\ninto the gamedata folder.");
-    use = variant == 1 ? (src.small.d ? &src.small : &src.big) : (src.big.d ? &src.big : &src.small);
-    A.small_view = use == &src.small;
-    A.have_big = src.big.d != NULL; A.have_small = src.small.d != NULL;
-    if (src.xm.d) { add_file("xm-orng.xm", src.xm.d, src.xm.n); src.xm.d = NULL; }
-    rc = load_package(use->d, use->n);
-    free(src.big.d); free(src.small.d); free(src.xm.d);
+    d = find_game(dir, &n);
+    if (!d) return fail("Game files not found.\nCopy minigolf.zip\ninto the gamedata folder.");
+    rc = load_package(d, n);
+    free(d);
     return rc;
 }

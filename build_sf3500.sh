@@ -7,7 +7,7 @@
 #   TEST=1 ./build_sf3500.sh    all test hooks, for QEMU only: build-sf3500-test/ (never package it)
 #
 # The release is profile-optimised (the event interpreter is the busy levels' main cost): a first "train" build
-# plays several levels under QEMU with random input, and the release is compiled from what that recorded. It needs
+# plays several screens under QEMU with random input, and the release is compiled from what that recorded. It needs
 # QEMU and the game data (GAMEDATA=...); without them, or with PGO=0, a plain optimised build is made.
 # MODE=verify builds the release's game code with the headless hooks, to compare its frames with the PC's.
 set -e
@@ -24,7 +24,7 @@ ARCH="-mips32r2 -mtune=74kc -mhard-float -EL --sysroot=$SYSROOT"
 CFLAGS="$ARCH -O2 -std=gnu99 -fno-strict-aliasing -Wall -Wno-unused-result -Wno-unused-function -Wno-unused-variable -Wno-misleading-indentation -DSF3500 -Isrc -Iplat -I$SYSROOT/usr/include/SDL2"
 FAST="-flto -fno-pic -mabicalls -mplt"
 NOPIE="-no-pie"                                          # whole-program; plain calls (no GOT) in the program itself
-GAME="main load run events ext input render config ui"  # compiled alike in the release and the verify build
+GAME="main load run events input render config ui"  # compiled alike in the release and the verify build
 PROFILE=$PWD/build-sf3500-profile
 
 PGO=${PGO:-1}
@@ -41,9 +41,6 @@ compile() {   # compile <out dir> <extra flags for game files> <extra for main.c
   done
   # the music mixer and the platform layer are not in the play profile (the profile run is silent): kept at plain -O2
   $CC $CFLAGS -c src/audio.c -o "$out/audio.o" & pids+=($!)
-  for f in blocksort bzlib compress crctable decompress huffman randtable; do      # bzip2 (the installer's music), plain -O2
-    $CC $ARCH -O2 -w -c third_party/bzip2/$f.c -o "$out/bz_$f.o" & pids+=($!)
-  done
   $CC $CFLAGS $platx -c src/plat_sdl.c -o "$out/plat_sdl.o" & pids+=($!)
   for f in hwdisp joykey hwaudio sf3500_mixer; do
     $CXX $ARCH -O2 -w -fno-exceptions -fno-rtti -Iplat -c plat/$f.cpp -o "$out/plat_$f.o" & pids+=($!)
@@ -57,7 +54,7 @@ train() {     # record how the game code runs: several screens with random input
   local out=build-sf3500-train n
   rm -rf "$out" "$PROFILE"
   compile "$out" "$FAST -fprofile-generate" "-DMINIGOLF_TRAIN" "-DMINIGOLF_TEST" "$FAST -fprofile-generate"
-  for n in 5 8 9 6 4 3 1 35; do
+  for n in 2 3 5 7 9 11 1 12; do
     SDL_VIDEODRIVER=dummy MINIGOLF_SEED=3 MINIGOLF_FRAME=$n MINIGOLF_HEADLESS=1 MINIGOLF_FUZZ=$((n+3)) MINIGOLF_MAXFRAMES=1500 \
       timeout 500 "$QEMU" -L "$SYSROOT" "$out/minigolf.stripped.mipsel" "$GAMEDATA" "$out/save$n" > "$out/train$n.log" 2>&1 \
       || { echo "profile run on screen $n failed: $out/train$n.log"; exit 1; }

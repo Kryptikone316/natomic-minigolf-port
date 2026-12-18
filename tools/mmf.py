@@ -29,11 +29,9 @@ def movement(b, o):
         n, lo, hi, loop, repos, rev = S('HHHBBB', b, p)
         m.update(min=lo, max=hi, loop=loop, reposition=repos, reverse=rev, steps=[])
         q = p + 10
-        for _ in range(n):
-            size = b[q + 1]
-            sp, dr, dx, dy, cs, sn, ln, pause = S('BBhhhhhh', b, q + 2)
-            m['steps'].append((sp, dr, dx, dy, cs, sn, ln, pause))
-            q += size
+        for _ in range(n):                     # MMF 1.5: plain 14 byte records
+            m['steps'].append(S('BBhhhhhh', b, q))
+            q += 14
     return m
 
 

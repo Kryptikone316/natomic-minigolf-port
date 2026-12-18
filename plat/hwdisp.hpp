@@ -19,6 +19,9 @@ int  hwdisp_active(void);
 void hwdisp_set_target_aspect(int num, int den);
 void hwdisp_set_filter(int nearest);
 void hwdisp_present(const void *src, int w, int h, int pitch_bytes);
+/* For the next hwdisp_present only: the parts (x, y, w, h) of the picture that differ from the one presented before.
+ * Without it the whole picture is copied. */
+void hwdisp_hint_changed(const int (*rects)[4], int n);
 void hwdisp_deinit(void);
 
 #ifdef __cplusplus

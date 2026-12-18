@@ -12,12 +12,14 @@
 #define MAX_FONTS 16
 #define MAX_SOUNDS 64
 #define MAX_GLOBALS 32
+#define MAX_MUSIC 8
+#define MAX_PARAS 4
 #define NALT 26
 
 enum { OT_QUICKBACK = 0, OT_BACKDROP = 1, OT_ACTIVE = 2, OT_STRING = 3, OT_LIVES = 6, OT_COUNTER = 7, OT_RTF = 8,
        OT_EXT = 32 };
 /* extension kinds, found by the 4-byte tag in the object definition */
-enum { EXT_NONE, EXT_BOX, EXT_FILE, EXT_ARRAY, EXT_DIRCALC, EXT_WINCTRL, EXT_DMC, EXT_BROWSER };
+enum { EXT_NONE, EXT_PARSER, EXT_MIXER, EXT_STORE, EXT_DMC, EXT_INI, EXT_PLUGIN, EXT_BUTTON, EXT_EDIT };
 
 typedef struct {
     int w, h, hx, hy, ax, ay;
@@ -65,9 +67,11 @@ typedef struct {
     int text_font;                          /* font bank handle of that paragraph */
     int text_flags;                         /* 1 centred, 2 right, 4 middle, 8 bottom */
     const char* text;                       /* first paragraph of a String object */
-    int box_w, box_h, box_image, box_mode;  /* KcBoxB */
-    int bar_reverse;                        /* bar counters: shrink towards the right/bottom instead */
     uint32_t bar_color;
+    int bar_reverse;                        /* bar counters: shrink towards the right/bottom instead */
+    int nparas;                             /* a String object's paragraphs */
+    const char* para[MAX_PARAS];
+    uint32_t para_color[MAX_PARAS];
 } Object;
 
 /* expression compiled to postfix */
@@ -103,12 +107,13 @@ typedef struct {
 
 typedef struct {
     int8_t t, n;
+    int8_t edge;                /* "upon collision": true only on the tick the contact starts */
     int8_t shared;              /* "overlaps another object": do both sides name a common type? -1 = not worked out yet */
     uint16_t obj;
     int flags, flags2;
     int np;
     Param* p;
-    unsigned timer_serial; int timer_last;   /* "every N ms": the frame it belongs to and when it last came true */
+    unsigned timer_serial; int timer_left;   /* "every N ms": the frame it belongs to and the time still to count */
 } Ace;
 
 typedef struct Row {
@@ -140,11 +145,10 @@ typedef struct {
 
 typedef struct { int rate, channels, frames; int16_t* pcm; char name[24]; } Sound;
 
-typedef struct { char name[32]; uint8_t* data; long len; } NamedFile;
+typedef struct { uint8_t* data; long len; } Music;      /* a MIDI file */
 
 typedef struct {
     int win_w, win_h, lives;
-    int small_view, have_big, have_small;   /* which of the two programs is loaded, and which were found */
     int font_face[MAX_FONTS];               /* which baked face stands for each of the game's fonts */
     int nframes;
     Frame frame[MAX_FRAMES];
@@ -153,14 +157,12 @@ typedef struct {
     Sound snd[MAX_SOUNDS];
     int nitems;
     uint16_t item_frame[64];
-    int nfiles;
-    NamedFile file[24];       /* the soundtrack modules */
+    Music mus[MAX_MUSIC];
 } App;
 
 extern App A;
 
-/* load.c: reads the installer, its zip, or the loose Mini Golf.exe, Mini Golf_smallres.exe and .xm in <dir>. Returns 0, or -1 with a message. */
-int app_load(const char* dir, int variant, char* err, size_t errlen);
-const NamedFile* app_file(const char* name);
+/* load.c: reads minigolf.zip, the installer in it, or the installed golf.exe in <dir>. Returns 0, or -1 with a message. */
+int app_load(const char* dir, char* err, size_t errlen);
 
 #endif

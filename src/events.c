@@ -108,11 +108,11 @@ static int members(int word, int type, const uint16_t** out) {
 enum { V_INT, V_DBL, V_STR };
 typedef struct { int type; int i; double d; const char* s; } V;
 
-static char strbuf[16][96];
+static char strbuf[16][400];
 static int strbuf_at;
 static const char* keep(const char* s) {
     char* b = strbuf[strbuf_at++ & 15];
-    snprintf(b, 96, "%s", s);
+    snprintf(b, 400, "%s", s);
     return b;
 }
 
@@ -132,8 +132,8 @@ static int inum(V v) {
 
 static V apply(int op, V a, V b) {
     if (a.type == V_STR && b.type == V_STR && op == 2) {
-        char t[96];
-        snprintf(t, sizeof t, "%.47s%.47s", a.s, b.s);
+        char t[400];
+        snprintf(t, sizeof t, "%.199s%.199s", a.s, b.s);
         return vstr(keep(t));
     }
     if (a.type == V_DBL || b.type == V_DBL) {
@@ -188,6 +188,9 @@ static Inst* ref_inst(Ctx* c, Inst* self, int word, int type) {
 static V obj_expr(Ctx* c, Inst* self, const XOp* x) {
     Inst* in = ref_inst(c, self, x->obj, x->t);
     if (!in) return vint(0);
+    if (x->t == OT_STRING && x->n == 49) return vstr(keep(in->text));                /* the text it shows */
+    if (in->o->ext == EXT_PARSER && x->n == 54) return vint((int)strlen(in->source));  /* the parsed string's length */
+    if (in->o->ext == EXT_INI || in->o->ext == EXT_EDIT) return vstr("");           /* the online form's name */
     if (x->t == OT_COUNTER && x->n == 48) return vint(in->value);                     /* a counter's value */
     switch (x->n) {
         case 1: return vint(ifloor(in->y));
@@ -195,9 +198,9 @@ static V obj_expr(Ctx* c, Inst* self, const XOp* x) {
         case 3: return vint(in->speed);
         case 6: return vint(in->dir);
         case 11: return vint(ifloor(in->x));
+        case 14: return vint(in->cur_anim);
+        case 15: return vint(G.by_obj[in->o->id].n);                                    /* how many there are */
         case 16: return vint(x->extra < NALT ? in->alt[x->extra] : 0);
-        case 82: if (x->t >= OT_EXT) return vint(ifloor(in->x)); break;   /* box: X coordinate */
-        case 48: if (x->t == 35) return vstr(""); break;                    /* an edit box's text */
         case 7: case 8: case 9: case 10: {
             int bx, by, bw, bh;
             if (!inst_box(in, &bx, &by, &bw, &bh)) return vint(0);
@@ -226,6 +229,7 @@ static V sys_expr(const XOp* x) {
     if (x->t == -5 && x->n == 0) return vint(G.ndraw);
     if (x->t == -6) return vint(0);                                   /* there is no mouse */
     if (x->t == -7 && x->n == 1) return vint(G.lives);
+    if (x->t == -1 && (x->n == 6 || x->n == 7)) return vstr("");        /* the game's drive and folder: only ever in front of a file name */
     unknown("expression", x->t, x->n);
     return vint(0);
 }
@@ -316,10 +320,12 @@ static V eval(Ctx* c, Inst* self, const Expr* e) {
             case X_COS: r = vdbl(cos((n ? num(st[--n]) : 0) * 3.14159265358979 / 180.0)); break;
             case X_SYS: r = sys_expr(x); break;
             case X_OBJ:
-                if (x->t == 34 && x->n == 48) {
-                    V key = n ? st[--n] : vstr("");
-                    Value v = arr_get(key.type == V_STR ? key.s : "");
-                    r = v.is_str ? vstr(keep(v.s)) : vint(v.i);
+                if (x->t == 32 && x->n == 51) {                                        /* the first n characters */
+                    int len = n ? inum(st[--n]) : 0;
+                    Inst* in = ref_inst(c, self, x->obj, x->t);
+                    char t[400];
+                    snprintf(t, sizeof t, "%.*s", len < 0 ? 0 : len > 399 ? 399 : len, in ? in->source : "");
+                    r = vstr(keep(t));
                 } else if (x->t == 2 && x->n == 13) {
                     int bit = n ? inum(st[--n]) : 0;
                     Inst* in = ref_inst(c, self, x->obj, x->t);
@@ -400,6 +406,14 @@ static int object_test(Ctx* c, Inst* in, const Ace* a) {
         case -2: return in->fin_anim == p[0].value && in->fin_tick == (int)G.tick;
         case -3: return inst_anim_playing(in, p[0].value);
         case -8: return (p[0].mask >> in->dir) & 1;
+        case -7: return !in->moving || in->speed == 0;                                  /* stopped */
+        case -20: return in->node_tick == G.tick + 1;                                   /* reached a path node */
+        case -22: {                                                                     /* within n pixels of the window's edge */
+            int m = pint(c, in, &p[0]), x, y, w, h;
+            if (!inst_box(in, &x, &y, &w, &h)) return 0;
+            x -= G.view_x; y -= G.view_y;
+            return x <= m || y <= m || x + w >= A.win_w - m || y + h >= A.win_h - m;
+        }
         case -28: return in->visible;
         case -10: {
             int x, y, w, h;
@@ -488,16 +502,31 @@ static const Boxes* other_boxes(Ctx* c, int key, const uint16_t* oids, int no) {
     return b;
 }
 
+/* "Upon collision" is true once for each contact: not again while the same object stays in touch, even with a
+ * different partner. Returns whether this contact is a new one, and notes that it is going on. */
+static int new_contact(Inst* in, const Ace* a) {
+    const int n = (int)(sizeof in->touch / sizeof in->touch[0]);
+    int i, spare = 0;
+    for (i = 0; i < n; i++) {
+        if (in->touch[i].cond == a) {
+            int fresh = in->touch[i].tick + 1 < G.tick;
+            in->touch[i].tick = G.tick;
+            return fresh;
+        }
+        if (in->touch[i].tick < in->touch[spare].tick) spare = i;
+    }
+    in->touch[spare].cond = a; in->touch[spare].tick = G.tick;
+    return 1;
+}
+
 static int object_condition(Ctx* c, const Ace* a) {
     const uint16_t* ids;
     int nm = members(a->obj, a->t, &ids), m, i, j, negate = a->flags2 & 1, total = 0;
 
-    if (a->t == 34 || a->t == 35) return 0;                                       /* the score form's button and edit boxes */
-    if (a->t == 9) return 0;                                                      /* the (empty) sub-application never ends */
-    if (a->t == 33) {                                                             /* file test */
-        if (a->n == -50) return save_exists(pstr(c, NULL, &a->p[0])) ^ negate;
-        unknown("condition", a->t, a->n);
-        return 0;
+    if (nm && A.obj[ids[0]].ext == EXT_BUTTON) return 0;          /* the online score form: the port has its own */
+    if (a->n == -33) {                                                            /* there are none of them left */
+        for (m = 0; m < nm; m++) { InstList* s = selection(c, ids[m]); total += s->n; }
+        return (total == 0) ^ negate;
     }
     if (a->n == -32) {                                                            /* number of objects */
         for (m = 0; m < nm; m++) { InstList* s = selection(c, ids[m]); total += s->n; }
@@ -562,6 +591,7 @@ static int object_condition(Ctx* c, const Ace* a) {
                         }
                     if (found && negate) break;
                 }
+                if (a->edge && found && !negate) found = new_contact(in, a);
                 if (found != negate) s->v[w++] = in;
             }
             s->n = w; total += w;
@@ -661,11 +691,14 @@ static int condition(Ctx* c, const Ace* a) {
         case -4 * 256 + 2: r = (int)(G.tick * (1000 / TICK_HZ)) < p[0].value; break;
         case -4 * 256 + 3: { int t = (int)(G.tick * (1000 / TICK_HZ)); r = t >= p[0].value && t < p[0].value + 1000 / TICK_HZ; break; }   /* timer equals */
         case -4 * 256 + 4: {                                                                  /* every N ms */
+            /* a countdown that runs only while the row gets this far (behind "key is down" it counts time held);
+             * the remainder is kept, so that "every 50 ms" averages 50 on 20 ms ticks */
             Ace* w = (Ace*)a;
-            int t = (int)(G.tick * (1000 / TICK_HZ)), period = p[0].value > 0 ? p[0].value : 1;
-            if (w->timer_serial != G.serial) { w->timer_serial = G.serial; w->timer_last = 0; }
-            r = t - w->timer_last >= period;
-            if (r) w->timer_last = t;
+            int period = p[0].value > 0 ? p[0].value : 1;
+            if (w->timer_serial != G.serial) { w->timer_serial = G.serial; w->timer_left = period; }
+            w->timer_left -= 1000 / TICK_HZ;
+            r = w->timer_left <= 0;
+            if (r) { w->timer_left += period; if (w->timer_left < 0) w->timer_left = 0; }
             break;
         }
         case -6 * 256 + 1: r = key_pressed(p[0].value); break;
@@ -749,6 +782,10 @@ static void object_action(Ctx* c, Inst* in, const Ace* a, int index) {
     }
     if (a->t == OT_STRING && a->n >= 48) {
         if (a->n == 55) in->text_shown = 1;                                       /* display the alterable string */
+        else if (a->n == 52) {                                                    /* show a paragraph */
+            v = p[0].value;
+            if (v >= 0 && v < in->o->nparas) { snprintf(in->text, sizeof in->text, "%s", in->o->para[v]); in->text_shown = 1; }
+        }
         else if (a->n == 56) snprintf(in->text, sizeof in->text, "%s", pstr(c, in, &p[0]));
         else unknown("action", a->t, a->n);
         return;
@@ -765,17 +802,17 @@ static void object_action(Ctx* c, Inst* in, const Ace* a, int index) {
         else unknown("action", a->t, a->n);
         return;
     }
-    if (in->o->ext == EXT_BOX && a->n == 49) {                                    /* set position */
-        v = pint(c, in, &p[0]);
-        inst_set_pos(in, v, pint(c, in, &p[1]));
-        return;
-    }
+    if (in->o->ext == EXT_PARSER && a->n == 48) { snprintf(in->source, sizeof in->source, "%s", pstr(c, in, &p[0])); return; }
     switch (a->n) {
         case 1: if (resolve_pos(c, in, &p[0].pos, &x, &y)) inst_set_pos(in, x, y); break;
         case 2: inst_set_pos(in, pint(c, in, &p[0]), in->y); break;
         case 3: inst_set_pos(in, in->x, pint(c, in, &p[0])); break;
         case 4: in->moving = 0; in->speed = 0; break;
-        case 5: in->moving = 1; if (!in->speed && in->o->mv.present) in->speed = in->o->mv.speed; break;
+        case 5:                                                  /* start */
+            in->moving = 1;
+            if (!in->speed && in->o->mv.present)                 /* a path's speed belongs to the leg it is on */
+                in->speed = in->o->mv.type == 5 && in->step < in->o->mv.nsteps ? in->o->mv.steps[in->step].speed : in->o->mv.speed;
+            break;
         case 6: in->speed = pint(c, in, &p[0]); if (in->speed < 0) in->speed = 0; break;
         case 7: v = pint(c, in, &p[0]); if (in->speed > v) in->speed = v; break;
         case 14:
@@ -802,6 +839,16 @@ static void object_action(Ctx* c, Inst* in, const Ace* a, int index) {
         case 39: v = pint(c, in, &p[0]); in->semi = v < 0 ? 0 : v > 128 ? 128 : v; in->ink = 1; break;
         case 40: inst_force_frame(in, pint(c, in, &p[0])); break;
         case 41: inst_restore_frame(in); break;
+        case 9: inst_bounce(in); break;
+        case 18: in->dir = pint(c, in, &p[0]) & 31; inst_refresh_image(in); break;    /* force a direction */
+        case 30: {                                                                  /* shoot an object at a position */
+            double tx, ty;
+            Inst* shot;
+            create_object(c, &p[0]);
+            shot = ref_inst(c, NULL, p[0].obj, OT_ACTIVE);
+            if (shot && a->np > 1 && resolve_pos(c, in, &p[1].pos, &tx, &ty)) inst_shoot(shot, tx, ty, p[0].value);
+            break;
+        }
         case 15: in->anim_stopped = 1; break;                                       /* stop the animation */
         case 16: in->anim_stopped = 0; break;                                       /* start it again */
         case 29: create_object(c, &p[0]); break;                                   /* shoot: make an object at a position round this one */
@@ -853,36 +900,18 @@ static void action(Ctx* c, const Ace* a, int program) {
         nm = members(a->obj, a->t, &ids);
         if (!nm) return;
         first = &A.obj[ids[0]];
-        if (a->t == 34 || a->t == 35) return;                       /* the online score form (button, edit boxes): the port has its own */
-        if (a->t >= OT_EXT && first->ext == EXT_ARRAY) {
-            if (a->n == 48 || a->n == 76 || a->n == 77) {
-                char key[64];
-                V val;
-                snprintf(key, sizeof key, "%s", pstr(c, NULL, &p[0]));
-                val = pval(c, NULL, &p[1]);
-                if (a->n == 48) {
-                    Value s;
-                    memset(&s, 0, sizeof s);
-                    s.is_str = val.type == V_STR;
-                    if (s.is_str) snprintf(s.s, sizeof s.s, "%s", val.s); else s.i = inum(val);
-                    arr_set(key, &s);
-                } else arr_add(key, a->n == 76 ? inum(val) : -inum(val));
-            } else if (a->n == 51) arr_clear();
-            else if (a->n == 56) arr_save(pstr(c, NULL, &p[0]));
-            else if (a->n == 57) arr_load(pstr(c, NULL, &p[0]));
-            else if (a->n != 74 && a->n != 75) unknown("array action", a->t, a->n);    /* 74/75: load/save in one go */
-            return;
-        }
-        if (a->t >= OT_EXT && first->ext == EXT_BROWSER) {          /* the online scoreboard becomes the local table */
-            if (a->n == 48 && strstr(pstr(c, NULL, &p[0]), "scoreboard.cgi")) G.ui_request = 1;
-            return;
-        }
-        if (a->t >= OT_EXT && first->ext == EXT_DMC) {
-            if (a->n == 58) music_load(pstr(c, NULL, &p[0]));
-            else if (a->n == 59) music_play();
-            else if (a->n == 60 || a->n == 85 || a->n == 86) music_stop();
-            else unknown("music action", a->t, a->n);
-            return;
+        if (a->t >= OT_EXT && a->n != 24) {                         /* 24: destroy, the same as for any object */
+            switch (first->ext) {
+                case EXT_DMC:                       /* the holes' tune is a file the installer never shipped */
+                    if (a->n == 49) music_play_file(pstr(c, NULL, &p[0]));
+                    else if (a->n != 50 && a->n != 56) unknown("music action", a->t, a->n);
+                    return;
+                /* The mixer's volume calls are left out: in a recording of the original neither its effects nor its
+                 * music get any quieter on the holes, where the game asks for 20 of one of them. */
+                case EXT_MIXER: case EXT_STORE: case EXT_INI: case EXT_PLUGIN: case EXT_BUTTON: case EXT_EDIT:
+                    return;     /* save data nothing reads, and the online score form (the port keeps its own table) */
+                default: break;                     /* the String Parser is handled object by object */
+            }
         }
         for (m = 0; m < nm; m++) {
             InstList* s;
@@ -916,10 +945,19 @@ static void action(Ctx* c, const Ace* a, int program) {
         case -2 * 256 - 0: sound_play(p[0].value); break;
         case -2 * 256 - 1: sound_stop_all(); break;                                  /* stop all samples */
         case -2 * 256 - 3: music_stop(); break;
+        case -2 * 256 - 2: music_play(p[0].value, 1); break;
+        case -2 * 256 - 5: music_play(p[0].value, a->np > 1 ? pint(c, NULL, &p[1]) : 1); break;
+        case -7 * 256 - 0: break;                                                    /* the player's score: nothing reads it */
+        case -3 * 256 - 0:                                                           /* the next screen */
+            if (G.frame + 1 < A.nframes) G.next_frame = G.frame + 1;
+            break;
         case -3 * 256 - 2:
             if (p[0].type == 26) { if (p[0].value < A.nitems) G.next_frame = A.item_frame[p[0].value]; }
             else G.next_frame = pint(c, NULL, &p[0]) - 1;
-            if (G.next_frame < 0 || G.next_frame >= A.nframes) G.next_frame = 0;
+            /* a screen number past the end goes to the last one: "out of strokes" jumps to screen 14 of 13, and the
+             * results screen has the words for it */
+            if (G.next_frame >= A.nframes) G.next_frame = A.nframes - 1;
+            if (G.next_frame < 0) G.next_frame = 0;
             break;
         case -3 * 256 - 4: G.quit = 1; break;
         case -3 * 256 - 5: G.restart_app = 1; break;

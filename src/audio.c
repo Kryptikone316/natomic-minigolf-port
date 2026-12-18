@@ -1,33 +1,44 @@
-/* Sound effects (the game's own PCM samples, resampled once to 48 kHz stereo) and its XM soundtrack through
- * jar_xm (WTFPL, derived from libxm). */
+/* Sound effects (the game's own PCM samples, resampled once to 48 kHz stereo) and its MIDI tunes, played by
+ * TinySoundFont (MIT) with the General MIDI SoundFont soundfont.sf2 that lies beside the program. */
 #include "game.h"
 #include "plat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include <stdbool.h>
 #include <math.h>
-#define JAR_XM_IMPLEMENTATION
-#include "../third_party/jar_xm.h"
+#define TSF_IMPLEMENTATION
+#define TSF_NO_STDIO
+#include "../third_party/tsf.h"
+#define TML_IMPLEMENTATION
+#define TML_NO_STDIO
+#include "../third_party/tml.h"
 
 #define RATE 48000
-#define MUSIC_GAIN 0.7f
+#define MUSIC_GAIN 1.0f      /* the tunes peak about 2 dB under full scale with the synth at -9 dB */
+#define MUSIC_RATE 32000
+#define MUSIC_VOICES 40
 #define SFX_GAIN 0.9f
 
 static short* pcm[MAX_SOUNDS];
 static int sounds_on = 1, music_on = 1;
 static float volume = 1.0f;
+static int audible;                                          /* the tune is being mixed */
 
+static void soundfont_load(void);
+static void stream_update(void);
 void audio_set(int sounds, int music, int percent) {
     sounds_on = sounds; music_on = music;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     volume = (float)(percent * percent) / 10000.0f;     /* squared: the steps then sound about evenly spaced */
+    stream_update();
 }
+
+char audio_music_dir[900] = "gamedata";
 
 void audio_init(void) {
     int i;
+    soundfont_load();
     for (i = 0; i < MAX_SOUNDS && i < PLAT_NSND; i++) {
         const Sound* s = &A.snd[i];
         long n, k;
@@ -71,79 +82,111 @@ void sound_stop_all(void) {
 
 int sound_playing(int id) { return id >= 0 && id < MAX_SOUNDS && play_end[id] > game_ms(); }
 
-static jar_xm_context_t* ctx;
-static const NamedFile* loaded;
-static int playing;
+static tsf* synth;
+static tml_message* song;                    /* the parsed tune */
+static const tml_message* cursor;            /* next event, read by the audio thread */
+static unsigned long long at_frame;          /* rendered so far */
+static int plays_left, current = -1;
 
-/* The handheld has one processor core, so mixing the music takes its time straight from the game. "Light" mixes at
- * half the rate (half the work) and fills in every other sample half way between its neighbours; only the music
- * loses some of its highest notes. */
-static int mix_step = 1;                 /* 1 = mixed at the output rate, 2 = light */
-static short last_left, last_right;      /* light: the newest mixed sample, which the next in-between needs */
-static short spare[2];                   /* light: a sample made but not yet asked for */
-static int have_spare;
-
-void music_set_light(int on) { mix_step = on ? 2 : 1; }
-
-static short to_s16(float x) {
-    float v = x * MUSIC_GAIN * 32767.0f;
-    if (v > 32767.0f) v = 32767.0f;
-    if (v < -32768.0f) v = -32768.0f;
-    return (short)v;
-}
-
-static void mix(short* dst, int frames) {
-    static float buf[1024 * 2];
-    int done = 0, i;
-    if (mix_step == 2 && have_spare && frames > 0) { dst[0] = spare[0]; dst[1] = spare[1]; have_spare = 0; done = 1; }
-    while (done < frames) {
-        int want = frames - done, n = (want + mix_step - 1) / mix_step;
-        if (n > 1024) n = 1024;
-        jar_xm_generate_samples(ctx, buf, (size_t)n);
-        for (i = 0; i < n; i++) {
-            short l = to_s16(buf[2 * i]), r = to_s16(buf[2 * i + 1]);
-            if (mix_step == 2) {
-                dst[done * 2] = (short)((last_left + l) / 2); dst[done * 2 + 1] = (short)((last_right + r) / 2);
-                done++;
-                last_left = l; last_right = r;
-                if (done == frames) { spare[0] = l; spare[1] = r; have_spare = 1; break; }
-            }
-            dst[done * 2] = l; dst[done * 2 + 1] = r;
-            done++;
-        }
+static void midi_event(const tml_message* m) {
+    switch (m->type) {
+    case TML_PROGRAM_CHANGE: tsf_channel_set_presetnumber(synth, m->channel, m->program, m->channel == 9); break;
+    case TML_NOTE_ON: tsf_channel_note_on(synth, m->channel, m->key, m->velocity / 127.0f); break;
+    case TML_NOTE_OFF: tsf_channel_note_off(synth, m->channel, m->key); break;
+    case TML_PITCH_BEND: tsf_channel_set_pitchwheel(synth, m->channel, m->pitch_bend); break;
+    case TML_CONTROL_CHANGE: tsf_channel_midi_control(synth, m->channel, m->control, m->control_value); break;
+    default: break;
     }
 }
 
+static void synth_reset(void) {
+    int c;
+    tsf_reset(synth);
+    for (c = 0; c < 16; c++) { tsf_channel_set_presetnumber(synth, c, 0, c == 9); tsf_channel_midi_control(synth, c, 7, 100); }
+}
+
+/* runs on the audio thread */
 static int music_fill(void* ud, short* dst, int frames) {
     unsigned long long t0 = plat_thread_us();
+    int done = 0;
     (void)ud;
-    mix(dst, frames);
+    while (done < frames) {
+        int n = frames - done;
+        unsigned msec = (unsigned)(at_frame * 1000 / MUSIC_RATE);
+        while (cursor && cursor->time <= msec) { midi_event(cursor); cursor = cursor->next; }
+        if (!cursor) {
+            if (--plays_left > 0) { synth_reset(); cursor = song; at_frame = 0; continue; }
+            break;                                     /* the tune is over */
+        }
+        if (n > 256) n = 256;
+        tsf_render_short(synth, dst + done * 2, n, 0);
+        done += n; at_frame += n;
+    }
     plat_perf_music((unsigned)(plat_thread_us() - t0));
-    return frames;
+    return done;
 }
+
+static void soundfont_load(void) {
+    const char* path = "soundfont.sf2";
+    FILE* f;
+    long n;
+    void* b = NULL;
+#ifdef MINIGOLF_TEST
+    if (getenv("MINIGOLF_SF2")) path = getenv("MINIGOLF_SF2");
+#endif
+    f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (n > 0 && (b = malloc((size_t)n)) && fread(b, 1, (size_t)n, f) == (size_t)n) synth = tsf_load_memory(b, (int)n);
+        free(b); fclose(f);
+    }
+    if (!synth) { fprintf(stderr, "minigolf: %s is missing or unreadable: no music\n", path); return; }
+    tsf_set_output(synth, TSF_STEREO_INTERLEAVED, MUSIC_RATE, -9.0f);
+    tsf_set_max_voices(synth, MUSIC_VOICES);          /* so that the audio thread never allocates for a voice */
+}
+
+static float music_gain(void) { return MUSIC_GAIN * volume; }
 
 void music_stop(void) {
     plat_stream_stop();
-    if (ctx) { jar_xm_free_context(ctx); ctx = NULL; }
-    playing = 0;
+    audible = 0;
+    if (song) { tml_free(song); song = NULL; cursor = NULL; }
+    current = -1;
 }
 
-void music_load(const char* name) {
-    const NamedFile* f = app_file(name);
-    if (f && f == loaded) return;
+/* A tune is kept while the music is switched off (and not mixed then), so that switching it on brings it back. */
+static void stream_update(void) {
+    int want = song && synth && music_on && volume > 0 && plat_stream_ok();
+    if (want && !audible) audible = plat_stream_start(music_fill, NULL, MUSIC_RATE, music_gain());
+    else if (!want && audible) { plat_stream_stop(); audible = 0; }
+    else if (audible) plat_stream_gain(music_gain());
+}
+
+static void start(const void* data, long len, int loops, int id) {
     music_stop();
-    loaded = f;
-    if (!f) fprintf(stderr, "minigolf: music file \"%s\" is missing\n", name);
+    song = tml_load_memory(data, (int)len);
+    if (!song) { fprintf(stderr, "minigolf: a tune could not be read\n"); return; }
+    if (synth) synth_reset();
+    cursor = song; at_frame = 0; plays_left = loops > 0 ? loops : 1;
+    current = id;
+    stream_update();
 }
 
-void music_play(void) {
-    if (!music_on || volume <= 0 || playing || !loaded || !plat_stream_ok()) return;   /* silent music is not mixed */
-    if (jar_xm_create_context_safe(&ctx, (const char*)loaded->data, (size_t)loaded->len, RATE / mix_step) != 0) {
-        ctx = NULL;
-        fprintf(stderr, "minigolf: music \"%s\" could not be read\n", loaded->name);
-        return;
-    }
-    last_left = last_right = 0; have_spare = 0;
-    playing = plat_stream_start(music_fill, NULL, RATE, volume);
-    if (!playing) { jar_xm_free_context(ctx); ctx = NULL; }
+void music_play(int handle, int loops) {
+    if (handle < 0 || handle >= MAX_MUSIC || !A.mus[handle].data) return;
+    start(A.mus[handle].data, A.mus[handle].len, loops, handle);
+}
+
+void music_play_file(const char* path) {
+    FILE* f;
+    long n;
+    void* b = NULL;
+    const char* base = strrchr(path, '\\');
+    char name[1024];
+    snprintf(name, sizeof name, "%s/%.100s", audio_music_dir, base ? base + 1 : path);
+    f = fopen(name, "rb");
+    if (!f) return;                                  /* the game's download does not come with it */
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n > 0 && n < (4 << 20) && (b = malloc((size_t)n)) && fread(b, 1, (size_t)n, f) == (size_t)n) start(b, n, 1000000, MAX_MUSIC);
+    free(b); fclose(f);
 }

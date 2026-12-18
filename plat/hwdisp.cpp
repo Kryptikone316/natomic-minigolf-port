@@ -95,6 +95,13 @@ void hwdisp_set_filter(int nearest) {
     }
 }
 
+static int g_hint[256][4], g_hint_n = -1;
+void hwdisp_hint_changed(const int (*rects)[4], int n) {
+    if (n < 0 || n > 256) { g_hint_n = -1; return; }
+    memcpy(g_hint, rects, (size_t)n * sizeof g_hint[0]);
+    g_hint_n = n;
+}
+
 static void pad_horizontal(const void *src, int w, int h, int pitch_bytes, int pad_w) {
     int need = pad_w * h;
     if (need > g_pad_cap) {
@@ -109,11 +116,24 @@ static void pad_horizontal(const void *src, int w, int h, int pitch_bytes, int p
     int off_x = (pad_w - w) / 2;
     if (off_x < 0) off_x = 0;
 
+    int whole = 1;
     if (pad_w != g_pad_w || h != g_pad_h) {
         memset(g_pad_buf, 0, (size_t)pad_w * h * sizeof(unsigned short));
         g_pad_w = pad_w;
         g_pad_h = h;
+    } else if (g_hint_n >= 0) whole = 0;                  /* the buffer holds the picture before: bring it up to date */
+    if (!whole) {
+        for (int k = 0; k < g_hint_n; k++) {
+            int rx = g_hint[k][0], ry = g_hint[k][1], rw = g_hint[k][2], rh = g_hint[k][3];
+            if (rx < 0 || ry < 0 || rx + rw > w || ry + rh > h) continue;
+            for (int y = ry; y < ry + rh; y++)
+                memcpy(g_pad_buf + (size_t)y * pad_w + off_x + rx,
+                       (const unsigned short *)((const char *)src + y * pitch_bytes) + rx, (size_t)rw * sizeof(unsigned short));
+        }
+        g_hint_n = -1;
+        return;
     }
+    g_hint_n = -1;
 
     for (int y = 0; y < h; y++) {
         const unsigned short *srow = (const unsigned short *)((const char *)src + y * pitch_bytes);
@@ -136,12 +156,25 @@ void hwdisp_present(const void *src, int w, int h, int pitch_bytes) {
     }
 
     int pad_w = (h * g_aspect_num / g_aspect_den + 7) & ~7;      /* the DMA engine prefers round widths */
+    if (pad_w > 854) pad_w = 854;       /* the panel is 854 wide; the driver drops any wider frame ("Frame is too large than screen size"), and 480 high 16:9 rounds up to 856 */
     if (pad_w <= w) {
         p_disp((void *)src, w, h, pitch_bytes);
         return;
     }
 
     pad_horizontal(src, w, h, pitch_bytes, pad_w);
+    if (g_pad_buf && getenv("HWDISP_PADCHECK")) {
+        static int told; if (!told) { told = 1; fprintf(stderr, "hwdisp: padding check is on\n"); }        /* test: the buffer kept from tick to tick must equal a fresh padding of this picture */
+        int off_x = (pad_w - w) / 2, bad = 0;
+        for (int y = 0; y < h && !bad; y++) {
+            const unsigned short *srow = (const unsigned short *)((const char *)src + y * pitch_bytes);
+            const unsigned short *drow = g_pad_buf + (size_t)y * pad_w;
+            for (int x = 0; x < pad_w; x++) {
+                unsigned short want = (x >= off_x && x < off_x + w) ? srow[x - off_x] : 0;
+                if (drow[x] != want) { bad = 1; fprintf(stderr, "hwdisp: PADDED PICTURE DIFFERS at row %d, column %d\n", y, x); break; }
+            }
+        }
+    }
     if (!g_pad_buf) {
         p_disp((void *)src, w, h, pitch_bytes);
         return;

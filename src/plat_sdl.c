@@ -7,6 +7,7 @@
  * Test hooks (both builds): MINIGOLF_HEADLESS=1 (no window/driver), MINIGOLF_SHOTS=<dir> + MINIGOLF_SHOT_EVERY=<frames>,
  * MINIGOLF_JOY="frame:mask,frame:mask" scripted pad (mask in hex or decimal), MINIGOLF_MAXFRAMES=<n>, MINIGOLF_SHOT_FRAMES="f1,f2,..." (save only those frames). */
 #include "plat.h"
+#include "game.h"
 #include <SDL.h>
 #include <stdio.h>
 #include <time.h>
@@ -106,7 +107,8 @@ static unsigned g_keys_held;
 static struct { PlatFill fill; void* ud; volatile int on; volatile float gain; } g_hstream;
 #endif
 
-uint16_t* plat_fb(void) { return g_fb; }
+uint16_t* plat_fb_game(void) { return g_fb; }
+uint16_t* plat_fb(void) { render_invalidate(); return g_fb; }       /* anyone else may draw on it: the next game picture is drawn whole */
 int plat_headless(void) { return g_headless; }
 unsigned plat_frame(void) { return g_frame; }
 void plat_set_fps(int fps) { g_fps = fps < 5 ? 5 : (fps > 120 ? 120 : fps); }
@@ -178,11 +180,7 @@ int plat_init(void) {
     if (!g_headless) {
         { int tries; for (tries = 0; tries < 5 && hwdisp_init() != 0; tries++) { fprintf(stderr, "minigolf: hwdisp_init failed (try %d), retrying\n", tries + 1); SDL_Delay(400); }
           if (!hwdisp_active()) { fprintf(stderr, "minigolf: hwdisp_init failed, giving up\n"); return -1; } }
-        {   /* SF3500_ASPECT=16:9 adds black side bars so the picture keeps its shape on that panel */
-            const char* a = getenv("SF3500_ASPECT");
-            int num = 0, den = 0;
-            if (a && sscanf(a, "%d:%d", &num, &den) == 2 && num > 0 && den > 0) hwdisp_set_target_aspect(num, den);
-        }
+        hwdisp_set_target_aspect(16, 9);        /* black side bars: the 4:3 picture keeps its shape on the panel */
         joykey_init();
         g_in_run = 1;
         g_in_thread = SDL_CreateThread(input_thread, "pad", NULL);
@@ -194,7 +192,7 @@ int plat_init(void) {
     if (SDL_Init(SDL_INIT_TIMER | SDL_INIT_EVENTS | (g_headless ? 0 : (SDL_INIT_VIDEO | SDL_INIT_AUDIO))) != 0) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return -1; }
     if (!g_headless) {
         SDL_AudioSpec want, have;
-        g_win = SDL_CreateWindow("Mini Golf", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCR_W * 3, SCR_H * 3, SDL_WINDOW_RESIZABLE);
+        g_win = SDL_CreateWindow("Mini Golf", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCR_W, SCR_H, SDL_WINDOW_RESIZABLE);
         g_ren = SDL_CreateRenderer(g_win, -1, 0);
         SDL_RenderSetLogicalSize(g_ren, SCR_W, SCR_H);
         g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_STREAMING, SCR_W, SCR_H);
@@ -311,7 +309,12 @@ void plat_present(void) {
     { static FILE* stream; static int tried; if (!tried) { const char* sp = getenv("MINIGOLF_RAWSTREAM"); tried = 1; if (sp) stream = fopen(sp, "wb"); } if (stream) fwrite(g_fb, 1, (size_t)SCR_W * SCR_H * 2, stream); }   /* test hook: every frame, raw RGB565 */
 #endif
 #ifdef SF3500
-    if (!g_headless) hwdisp_present(g_fb, SCR_W, SCR_H, SCR_W * 2);
+    if (!g_headless) {
+        int (*ch)[4];
+        int n = render_changed(&ch);
+        hwdisp_hint_changed(ch, n);                   /* n >= 0: only these parts of the picture differ from the one before */
+        hwdisp_present(g_fb, SCR_W, SCR_H, SCR_W * 2);
+    }
 #else
     if (!g_headless) {
         SDL_UpdateTexture(g_tex, NULL, g_fb, SCR_W * 2);

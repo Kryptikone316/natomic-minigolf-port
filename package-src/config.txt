@@ -1,0 +1,6 @@
+# Mini Golf: settings. The Options screen changes these (and rewrites this file); they can also be edited by hand.
+# Delete the file to get the normal settings back.
+
+sounds = on
+music = on
+volume = 100

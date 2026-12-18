@@ -10,8 +10,8 @@
 extern "C" {
 #endif
 
-#define SCR_W 640                   /* the frame sent to the display: 16:9 panel, the game picture sits in it */
-#define SCR_H 360
+#define SCR_W 640                   /* the game's own size; on the handheld black side bars keep its shape on the 16:9 panel */
+#define SCR_H 480
 #define PLAT_NSND 32
 
 /* Button bits returned by plat_buttons() (same order as the device's pad). */
@@ -22,6 +22,7 @@ enum {
 };
 
 int plat_init(void);                 /* 0 = ok */
+uint16_t* plat_fb_game(void);        /* the same screen, for render_frame only: it keeps what it drew there from one tick to the next */
 uint16_t* plat_fb(void);             /* the SCR_W x SCR_H RGB565 screen, rows are SCR_W pixels apart */
 void plat_present(void);             /* sends the frame, then sleeps to hold the frame rate */
 unsigned plat_buttons(void);         /* held buttons */

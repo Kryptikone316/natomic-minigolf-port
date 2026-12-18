@@ -16,6 +16,7 @@ typedef struct Inst {
     uint32_t flags;
     int visible, dead, destroying;
     int flash_ms, flash_t, flash_on;
+    struct { const void* cond; unsigned tick; } touch[16];   /* "upon collision" conditions true for this object lately */
     int ink, semi;              /* semi: 0 opaque .. 128 invisible */
     /* animation */
     int forced_anim;            /* -1 = follow movement */
@@ -40,6 +41,10 @@ typedef struct Inst {
     char text[400];
     int text_shown;
     int picked;                 /* scratch mark for inst_bring_all */
+    double prev_x, prev_y;      /* where it was before this tick's movement step (for bouncing) */
+    int bullet;                 /* shot by the "shoot" action: flies straight at its speed */
+    unsigned node_tick;         /* the tick + 1 on which a path movement reached a node */
+    char source[400];           /* the String Parser's string */
     /* the last wall test's answer: it only changes with the picture or the rectangle (the level's mask is fixed) */
     int wall_image, wall_x, wall_y, wall_hit;   /* wall_image is the image handle + 1; 0 = nothing remembered */
 } Inst;
@@ -75,26 +80,24 @@ typedef struct {
 
 extern Game G;
 
-/* ui.c: the high-score table and the name entry */
-enum { UI_NONE, UI_SCORES, UI_ENTRY, UI_OVER, UI_PAUSE, UI_PAUSE_OPT };
+/* ui.c: the launcher, the pause menu, the high-score table and the name entry */
+enum { UI_NONE, UI_SCORES, UI_ENTRY, UI_PAUSE, UI_PAUSE_OPT };
 void ui_init(const char* savedir);
 int ui_mode(void);
 void ui_open_scores(void);
 void ui_open_scores_resettable(void);     /* the launcher's table: X wipes it, after asking */
-void ui_open_gameover(int score, int level);
+void ui_open_gameover(int score);
 void ui_open_pause(const uint16_t* fb);   /* the frame on screen is kept, dimmed, behind the menu */
 int ui_frozen(void);                      /* the game stands still behind this screen and is not drawn */
 int ui_update(unsigned pad);            /* 1 on the tick the screen closes */
 void ui_draw(uint16_t* fb);
-void render_set_native_text(int on);              /* leave the text objects out of the picture (they are drawn by render_compose) */
-void render_compose_reset(void);                 /* the display frame was drawn on by someone else: scale everything again */
 void render_text(uint16_t* fb, int w, int h, int pitch, int x, int y, const char* t, int scale, uint16_t color);
 int render_text_w(const char* t, int scale);
 void render_clear(uint16_t* fb, int w, int h, int pitch, int y0, int y1, uint16_t color);
 
 /* run.c */
 void frame_start(int n);
-int global_value(const char* name);   /* the kept value of a global counter, by object name */
+int counter_value(const char* name);   /* the value of the first counter of that name in this frame, else the kept one */
 void globals_reset(void);           /* a new game: the global counters start over */
 void frame_update(void);            /* animations and movements, once per tick */
 void frame_sweep(void);             /* removes destroyed objects */
@@ -102,6 +105,8 @@ void frame_snapshot(void);          /* fixes what this tick's picture shows of e
 Inst* inst_create(int obj, double x, double y);
 void inst_destroy(Inst* in);
 void inst_set_pos(Inst* in, double x, double y);
+void inst_bounce(Inst* in);
+void inst_shoot(Inst* in, double tx, double ty, int speed);
 void inst_force_anim(Inst* in, int anim);
 void inst_force_frame(Inst* in, int frame);
 void inst_restore_frame(Inst* in);
@@ -132,27 +137,16 @@ void events_frame_start(void);
 void events_run(void);
 extern unsigned g_unknown_ops;
 
-/* ext.c: the array extension, save files, file test */
-typedef struct { int is_str; int i; char s[64]; } Value;
-void arr_set(const char* key, const Value* v);
-Value arr_get(const char* key);
-void arr_clear(void);
-void arr_add(const char* key, int n);
-int arr_save(const char* name);
-int arr_load(const char* name);
-int save_exists(const char* name);
-void save_set_dir(const char* dir);
-
 /* audio.c */
 void audio_init(void);
+extern char audio_music_dir[900];            /* where an outside tune is looked for */
 void sound_play(int handle);
 void sound_stop_all(void);
-int sound_playing(int handle);      /* still sounding (by its length) */
-void music_load(const char* name);
-void music_play(void);
-void music_set_light(int on);
-void audio_set(int sounds_on, int music_on, int volume);       /* before the game starts */
+int sound_playing(int handle);              /* by the game's clock, sound on or off */
+void music_play(int handle, int loops);      /* a tune of the game's own; loops = times to play it */
+void music_play_file(const char* path);      /* an outside MIDI file, for ever; silent if it is not there */
 void music_stop(void);
+void audio_set(int sounds_on, int music_on, int volume);
 
 /* input.c: keys are Windows virtual-key codes as used by the game's events */
 void input_update(unsigned pad);
@@ -163,26 +157,17 @@ void input_set_menu(int on);                  /* A and B confirm too (the menus)
 
 /* render.c */
 void render_frame(uint16_t* fb, int w, int h, int pitch);
+void render_invalidate(void);               /* the buffer was written to by something else: draw it all next time */
+int render_changed(int (**out)[4]);          /* the strips (x, y, w, h) the last render_frame rebuilt; -1: all of the picture */
 void render_message(uint16_t* fb, int w, int h, int pitch, const char* msg);
-void render_pause(uint16_t* fb, int w, int h, int pitch);
 /* config.c: the player's settings, from config.txt */
-#define FPS_MIN 25
-#define FPS_MAX TICK_HZ                      /* the original's own speed: the settings only go down */
-#define FPS_STEP 5
 typedef struct {
-    int video;                  /* 0 the whole level scaled down (1024 wide), 1 the 640 wide program (scrolls, 1:1) */
-    int light_music;            /* music mixed at half rate */
     int sounds, music;          /* on or off */
     int volume;                 /* 0..100, sounds and music together */
-    int fps;                    /* game steps (and pictures) a second; the original runs 50 */
 } Config;
 void config_load(const char* path, Config* c);
 void ui_set_config(Config* c, const char* config_path);   /* ui.c: where the pause menu's options are kept */
 int launcher(Config* c, const char* config_path);   /* ui.c: the first screen; 1 = play, 0 = leave */
 int config_save(const char* path, const Config* c);            /* 0 = written */
-
-/* render.c: the picture. render_frame draws the game at its own size (A.win_w x A.win_h); render_compose puts it
- * into the display frame (scaled down for the wide program) */
-void render_compose(uint16_t* dst, int dw, int dh, int dpitch, const uint16_t* src, int sw, int sh, int spitch, int small_view, int crop);
 
 #endif

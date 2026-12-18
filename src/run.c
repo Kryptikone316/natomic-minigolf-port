@@ -107,6 +107,15 @@ void inst_set_dir_mask(Inst* in, uint32_t mask) {
 
 int inst_anim_playing(const Inst* in, int anim) { return in->cur_anim == anim && !in->finished; }
 
+/* An object whose one animation sits in the "disappearing" slot is a one-off effect: it goes when that has played.
+ * FUSION: to be checked against the original. */
+static int only_disappears(const Object* o) {
+    int i;
+    if (!o->anims || o->nanims <= 4 || !o->anims[4]) return 0;
+    for (i = 0; i < o->nanims; i++) if (i != 4 && o->anims[i]) return 0;
+    return 1;
+}
+
 static void anim_step(Inst* in) {
     const AnimDir* d;
     int speed;
@@ -122,7 +131,13 @@ static void anim_step(Inst* in) {
     d = cur_dir(in);
     if (!d || in->finished) { inst_refresh_image(in); return; }
     speed = d->min;
-    if (d->max > d->min && in->speed > 0) speed = d->min + (d->max - d->min) * (in->speed > 100 ? 100 : in->speed) / 100;
+    if (d->max > d->min) {
+        /* Measured against the original: the ball ("bouncing ball" movement, type 4) has no speed range, so its
+         * animations run half way between the two settings however fast it goes: sinking takes 0.8 s. Things that
+         * never move run at the minimum (the water). */
+        if (in->o->mv.type == 4) speed = d->min + (d->max - d->min) / 2;
+        else if (in->speed > 0) speed = d->min + (d->max - d->min) * (in->speed > 100 ? 100 : in->speed) / 100;
+    }
     in->counter += speed;
     /* Measured against the original: the counter runs on from one animation to the next, and a picture changes
      * when it goes past 100 (not on reaching it). */
@@ -135,7 +150,7 @@ static void anim_step(Inst* in) {
                 continue;
             }
             in->fin_anim = in->cur_anim; in->fin_tick = (int)G.tick;
-            if (in->destroying) { in->dead = 1; return; }
+            if (in->destroying || only_disappears(in->o)) { in->dead = 1; return; }
             if (in->forced_anim >= 0) {
                 /* FUSION: a forced animation with a fixed repeat count is released when it ends */
                 int ended = in->cur_anim;
@@ -167,6 +182,17 @@ static void path_begin_step(Inst* in) {
 
 static void move_step(Inst* in) {
     const Movement* mv = &in->o->mv;
+    in->prev_x = in->x; in->prev_y = in->y;
+    if (in->bullet) {
+        double a = in->dir * 3.14159265358979 / 16.0, v = in->speed / 8.0;
+        in->x += v * cos(a);
+        in->y -= v * sin(a);
+        {   /* a shot that has left the level is gone */
+            const Frame* f = &A.frame[G.frame];
+            if (in->x < -64 || in->y < -64 || in->x > f->w + 64 || in->y > f->h + 64) in->dead = 1;
+        }
+        return;
+    }
     if (!mv->present || !in->moving) return;
     if (mv->type == 4) {                                            /* ball: speed/8 pixels per tick */
         double a = in->dir * 3.14159265358979 / 16.0, v = in->speed / 8.0;
@@ -186,6 +212,7 @@ static void move_step(Inst* in) {
         }
         if (in->step_done >= s->length) {
             in->x = in->step_x + s->dx; in->y = in->step_y + s->dy;
+            in->node_tick = G.tick + 1;
             if (++in->step >= mv->nsteps) {
                 if (mv->loop) in->step = 0;
                 else { in->moving = 0; in->speed = 0; return; }
@@ -201,14 +228,81 @@ void inst_set_pos(Inst* in, double x, double y) {
     inst_update_box(in);
 }
 
+void inst_shoot(Inst* in, double tx, double ty, int speed) {
+    double ang = atan2(in->y - ty, tx - in->x);
+    in->dir = ifloor(ang * 16.0 / 3.14159265358979 + 0.5) & 31;
+    in->speed = speed; in->moving = 1; in->bullet = 1;
+    inst_refresh_image(in);
+}
+
+/* Is the object, at x,y instead of where it is, on something solid? */
+static int solid_at(Inst* in, double x, double y) {
+    double ox = in->x, oy = in->y;
+    int r;
+    in->x = x; in->y = y; inst_update_box(in);
+    r = inst_overlap_backdrop(in);
+    in->x = ox; in->y = oy; inst_update_box(in);
+    return r;
+}
+
+/* The ball movement's "bounce": back to the last free place on the way, then the direction mirrored off whatever
+ * side was hit (the walls are square blocks). Against the window's edge (the title's stars) the edge is the wall.
+ * Matches a recording of the original within a few pixels over five walls. */
+void inst_bounce(Inst* in) {
+    int horiz = 0, vert = 0;
+    if (inst_overlap_backdrop(in)) {
+        double fx = in->prev_x, fy = in->prev_y, dx = in->x - fx, dy = in->y - fy;
+        if (!solid_at(in, fx, fy)) {
+            double lo = 0, hi = 1;
+            int k;
+            for (k = 0; k < 8; k++) {
+                double mid = (lo + hi) / 2;
+                if (solid_at(in, fx + dx * mid, fy + dy * mid)) hi = mid; else lo = mid;
+            }
+            {
+                double ax = fx + dx * lo, ay = fy + dy * lo, bx = fx + dx * hi, by = fy + dy * hi;
+                horiz = solid_at(in, bx, ay);
+                vert = solid_at(in, ax, by);
+                in->x = ax; in->y = ay;
+            }
+        } else { in->x = fx; in->y = fy; }
+    } else {
+        int x, y, w, h;
+        if (!inst_box(in, &x, &y, &w, &h)) return;
+        x -= G.view_x; y -= G.view_y;
+        horiz = x <= 16 || x + w >= A.win_w - 16;
+        vert = y <= 16 || y + h >= A.win_h - 16;
+    }
+    if (horiz && !vert) in->dir = (16 - in->dir) & 31;
+    else if (vert && !horiz) in->dir = (32 - in->dir) & 31;
+    else in->dir = (in->dir + 16) & 31;
+    inst_update_box(in);
+    /* In a corner the second wall can be one step further on. The game's rule bounces only once for an unbroken touch,
+     * so it would be missed and the ball would leave the course: turn away from that wall too, now. */
+    if (in->speed > 0) {
+        double a = in->dir * 3.14159265358979 / 16.0, v = in->speed / 8.0;
+        double nx = in->x + v * cos(a), ny = in->y - v * sin(a);
+        if (solid_at(in, nx, ny)) {
+            int side = solid_at(in, nx, in->y), top = solid_at(in, in->x, ny);
+            if (side && !top) in->dir = (16 - in->dir) & 31;
+            else if (top && !side) in->dir = (32 - in->dir) & 31;
+            else in->dir = (in->dir + 16) & 31;
+            inst_update_box(in);
+        }
+    }
+    inst_refresh_image(in);
+}
+
 /* ------------------------------------------------------------------ creation */
 static void draw_add(Inst* in) { if (G.ndraw < MAX_INST) G.draw[G.ndraw++] = in; }
 
 /* counters flagged "global" keep their value from one frame to the next */
 static int g_gset[MAX_OBJECTS], g_gval[MAX_OBJECTS];
 void globals_reset(void) { memset(g_gset, 0, sizeof g_gset); }
-int global_value(const char* name) {
+int counter_value(const char* name) {
     int i;
+    for (i = 0; i < G.ndraw; i++)
+        if (G.draw[i]->o->type == OT_COUNTER && !strcmp(G.draw[i]->o->name, name)) return G.draw[i]->value;
     for (i = 0; i < MAX_OBJECTS; i++)
         if (A.obj[i].used && A.obj[i].global && !strcmp(A.obj[i].name, name)) return g_gset[i] ? g_gval[i] : A.obj[i].initial;
     return 0;
@@ -223,12 +317,13 @@ Inst* inst_create(int obj, double x, double y) {
     if (!in) return NULL;
     in->o = o; in->uid = (int)++G.uid; in->placed = -1; in->x = x; in->y = y;
     in->visible = o->type < OT_ACTIVE ? 1 : (o->type == OT_ACTIVE || o->type == OT_STRING || o->type == OT_COUNTER) ? (o->flags & 8) != 0 : 1;
+    in->prev_x = x; in->prev_y = y;
     in->forced_anim = -1; in->forced_frame = -1; in->image = -1; in->fin_tick = -1; in->drawn_image = -1;
     in->semi = 0; in->ink = o->ink;
     if (o->ink == 1) in->semi = o->inkamount > 128 ? 128 : o->inkamount;
     if (o->mv.present) {
         in->moving = o->mv.moving;
-        in->speed = o->mv.speed;
+        in->speed = o->mv.moving ? o->mv.speed : 0;      /* not moving at start: it reads as stopped */
         for (i = 0; i < 32; i++) if (o->mv.dirs & (1u << i)) break;
         if (o->mv.dirs == 0xffffffffu) in->dir = rnd(32); else if (i < 32) in->dir = i;
     }
@@ -534,7 +629,7 @@ static void carry(int dx, int dy) {
     if (!dx && !dy) return;
     for (i = 0; i < G.ndraw; i++) {
         Inst* in = G.draw[i];
-        if (in->o->type >= OT_ACTIVE && in->o->ext != EXT_BOX && (in->o->oeflags & 0x0800)) {
+        if (in->o->type >= OT_ACTIVE && (in->o->oeflags & 0x0800)) {
             inst_set_pos(in, in->x + dx, in->y + dy);
             in->shown_x += dx; in->shown_y += dy;
             in->drawn_x0 += dx; in->drawn_x1 += dx; in->drawn_y0 += dy; in->drawn_y1 += dy;
